@@ -1,5 +1,5 @@
 export const PROMPT_VERSION = "1.1";
-export const MODEL_VERSION = "gemini-2.0-flash";
+export const MODEL_VERSION = "gemini-2.5-flash";
 
 export const ALLOWED_ORIGINS = [
     "http://localhost:8080",
