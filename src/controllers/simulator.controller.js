@@ -2,8 +2,19 @@ import { supabase } from "../config/supabase.js";
 import { logger } from "../utils/logger.js";
 import { sha256 } from "../utils/crypto.js";
 import { callGemini } from "../services/gemini.service.js";
-import { buildSimulatorQuestionsPrompt } from "../prompts/simulatorQuestions.prompt.js";
+import {
+    QUESTIONS_PROMPT_VERSION,
+    buildSimulatorQuestionsPrompt,
+    orderQuestionsByFocuses,
+    questionsCoverFocuses,
+} from "../prompts/simulatorQuestions.prompt.js";
 import { buildSimulatorRecommendPrompt } from "../prompts/simulatorRecommend.prompt.js";
+import {
+    focusFingerprint,
+    normalizeFocusesPayload,
+    resolveQuestFocuses,
+    userFocusesOf,
+} from "../utils/questFocus.js";
 
 // Hard cap on how many questions a user answers per session.
 const MAX_SESSION_QUESTIONS = 5;
@@ -55,10 +66,25 @@ const isValidCachedQuestions = (questions) =>
 
 export const generateQuestions = async (req, res) => {
     try {
-        const { data, metrics, force_refresh } = req.body;
+        const { data, metrics, force_refresh, user_focuses } = req.body;
         const userId = req.user.id;
 
-        const dataHash = sha256(JSON.stringify({ metrics, riskAppetite: data?.riskAppetite }));
+        const focuses = resolveQuestFocuses(data, metrics, user_focuses);
+        const userFocuses = userFocusesOf(focuses);
+        if (userFocuses.length !== 2) {
+            return res.status(400).json({
+                error: "Select exactly 2 quest focuses from your finance checkup before starting.",
+            });
+        }
+
+        const dataHash = sha256(
+            JSON.stringify({
+                metrics,
+                riskAppetite: data?.riskAppetite,
+                focuses: focusFingerprint(userFocuses),
+                prompt_version: QUESTIONS_PROMPT_VERSION,
+            })
+        );
 
         if (!force_refresh) {
             const { data: cached, error: cacheError } = await supabase
@@ -75,6 +101,7 @@ export const generateQuestions = async (req, res) => {
                         questions: cached.questions,
                         cached: true,
                         max_questions: MAX_SESSION_QUESTIONS,
+                        focuses,
                     });
                 }
                 logger.warn("simulator_cache_stale_shape", {
@@ -101,22 +128,44 @@ export const generateQuestions = async (req, res) => {
             }
         }
 
-        const prompt = buildSimulatorQuestionsPrompt({
-            metrics,
-            data,
-            force_refresh,
-            conversation_history: [],
-            count: MAX_SESSION_QUESTIONS,
-        });
-        const output = await callGemini(prompt);
-        const questions = normalizeQuestions(output).slice(0, MAX_SESSION_QUESTIONS);
+        const generateFocusedQuestions = async (coverageRetry = false) => {
+            const prompt = buildSimulatorQuestionsPrompt({
+                metrics,
+                data,
+                force_refresh,
+                conversation_history: [],
+                count: MAX_SESSION_QUESTIONS,
+                focuses,
+                coverageRetry,
+            });
+            const output = await callGemini(prompt);
+            const normalized = normalizeQuestions(output);
+            return orderQuestionsByFocuses(normalized, focuses).slice(0, MAX_SESSION_QUESTIONS);
+        };
+
+        let questions = await generateFocusedQuestions(false);
 
         if (!questions.length) {
-            logger.error("simulator_questions_empty_llm_output", {
-                user_id: userId,
-                raw: output,
-            });
+            logger.error("simulator_questions_empty_llm_output", { user_id: userId });
             return res.status(502).json({ error: "Model returned no usable questions" });
+        }
+
+        if (!questionsCoverFocuses(questions, focuses)) {
+            logger.warn("simulator_focus_coverage_miss", {
+                user_id: userId,
+                required: focuses.map((f) => f.theme),
+                got: questions.map((q) => q.theme),
+            });
+            const retry = await generateFocusedQuestions(true);
+            if (retry.length && questionsCoverFocuses(retry, focuses)) {
+                questions = retry;
+            } else if (retry.length) {
+                questions = retry;
+                logger.warn("simulator_focus_coverage_miss_after_retry", {
+                    user_id: userId,
+                    got: questions.map((q) => q.theme),
+                });
+            }
         }
 
         await supabase.from("simulator_question_cache").upsert(
@@ -129,7 +178,12 @@ export const generateQuestions = async (req, res) => {
             { onConflict: "user_id,data_hash" }
         );
 
-        res.json({ questions, max_questions: MAX_SESSION_QUESTIONS });
+        res.json({
+            questions,
+            max_questions: MAX_SESSION_QUESTIONS,
+            focuses,
+            cached: false,
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -140,7 +194,7 @@ export const generateQuestions = async (req, res) => {
 // client should then POST to /simulator/recommend with the collected qna.
 export const generateNextQuestions = async (req, res) => {
     try {
-        const { data, metrics, conversation_history = [] } = req.body;
+        const { data, metrics, conversation_history = [], user_focuses } = req.body;
         const history = slimHistory(conversation_history);
         const answered = countAnswered(history);
         const remaining = MAX_SESSION_QUESTIONS - answered;
@@ -154,15 +208,21 @@ export const generateNextQuestions = async (req, res) => {
             });
         }
 
+        const focuses = resolveQuestFocuses(data, metrics, user_focuses);
+
         const prompt = buildSimulatorQuestionsPrompt({
             metrics,
             data,
             force_refresh: false,
             conversation_history: history,
             count: remaining,
+            focuses,
         });
         const output = await callGemini(prompt);
-        const questions = normalizeQuestions(output).slice(0, remaining);
+        const questions = orderQuestionsByFocuses(
+            normalizeQuestions(output),
+            focuses
+        ).slice(0, remaining);
 
         res.json({
             questions,
@@ -170,6 +230,7 @@ export const generateNextQuestions = async (req, res) => {
             answered,
             remaining,
             max_questions: MAX_SESSION_QUESTIONS,
+            focuses,
         });
     } catch (err) {
         logger.error("simulator_next_questions_error", err);
@@ -287,8 +348,15 @@ export const rateQuestion = async (req, res) => {
 
 export const recommend = async (req, res) => {
     try {
-        const { qna, metrics, data } = req.body; // array of { question, answer }
-        const prompt = buildSimulatorRecommendPrompt({ qna, metrics, data });
+        const { qna, metrics, data, user_focuses, focuses } = req.body;
+        const resolvedFocuses = normalizeFocusesPayload(focuses, data, metrics, user_focuses);
+
+        const prompt = buildSimulatorRecommendPrompt({
+            qna,
+            metrics,
+            data,
+            focuses: resolvedFocuses,
+        });
         const output = await callGemini(prompt);
         res.json(output);
     } catch (err) {
