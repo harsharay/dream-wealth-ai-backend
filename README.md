@@ -2,6 +2,17 @@
 
 This is the secure backend proxy for the Dream WealthPilot AI Insights feature. It protects the Gemini API key, manages IP rate limits, enforces user quotas, and interacts with Supabase for data caching.
 
+## Quest LLM budget (token-lean)
+
+Quest may call the model only for:
+
+- `POST /api/simulator/questions`
+- `POST /api/simulator/recommend`
+
+Do **not** add LLM calls for week expansion, check-ins, progress copy, or outcome deltas — those are deterministic (`mission_data` + FE `mission-plan`). Enrich recommend JSON (`cadence`, `focus_ids`) inside the existing recommend call only. See `src/config/questLlmBudget.js`.
+
+Optional DB migration for mission metadata: run `../dream-wealth-ai/supabase_mission_tracking.sql` (adds `action_tracking.mission_data` jsonb). Without it, the API packs meta into `action_items` as a fallback.
+
 ## Architecture: AI Insights Flow
 
 To ensure atomic transactions, prevent race conditions, and minimize AI costs, the system uses the following robust flow for every `/api/insights` request:

@@ -7,4 +7,5 @@ export const corsOptions = {
     },
     methods: ["GET", "POST", "PUT", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    exposedHeaders: ["X-Insights-Cache"],
 };
